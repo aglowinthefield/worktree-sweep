@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+# Keeps each repo's main checkout current and removes finished linked worktrees
+# under <repo>/.worktrees/, across every repo.
+#
+#   worktree-sweep                    dry run over all discovered repos
+#   worktree-sweep --apply            refresh and remove
+#   worktree-sweep [opts] <repo>...   only these repos (primary checkout paths)
+#   worktree-sweep --idle-days N      idle threshold for branches with no PR (default 7)
+#   worktree-sweep --no-refresh       leave main checkouts alone; only sweep
+#   worktree-sweep --install-agent    run `--apply` every 2 hours (launchd on macOS,
+#                                     a systemd user timer on Linux)
+#
+# Repos: each git repo directly under the directories in $WORKTREE_SWEEP_ROOTS
+# (colon separated, default ~/code). Every repo is refreshed; repos with a
+# .worktrees/ directory are also swept. Worktrunk's `worktree-path` can put
+# worktrees there for every repo.
+#
+# Refresh: the main checkout is fast-forwarded to origin's default branch when
+# it is on that branch, has no tracked changes, and has no commits missing from
+# origin. A process running there sees the new files, as after a `git pull`.
+# When the fast-forward changes package-lock.json, pnpm-lock.yaml or bun.lock
+# and node_modules exists, the matching package manager installs, without
+# writing the lockfile. New worktrees can then clone current dependencies from
+# the main checkout instead of installing their own.
+#
+# A worktree is removed only when all of these hold:
+#   - it is not locked (`git worktree lock`);
+#   - no process has its working directory inside it (a live agent or shell);
+#   - `git status` is empty;
+#   - its ignored files are all regenerable: node_modules, build caches and
+#     similar, plus any extended regex lines in <repo>/.config/worktree-sweep.regex.
+#     Anything else (logs, artifacts, local config) keeps it;
+#   - its branch's PR is merged or closed and the worktree has been quiet for an
+#     hour; or it has no PR and has been idle for --idle-days. A detached HEAD
+#     also needs its commit reachable from some branch.
+#
+# Removal goes through `wt remove --yes --no-delete-branch` when worktrunk is
+# installed, so the repo's pre-remove hook runs (to stop a worktree's dev
+# containers, for example). Otherwise `git worktree remove`. Branches
+# are always kept; `git worktree add .worktrees/<name> <branch>` restores one.
+#
+# A repo is skipped, not guessed at, when `gh` cannot list its PRs. Nothing is
+# removed anywhere when the process list cannot be read.
+
+set -euo pipefail
+
+APPLY=false
+IDLE_DAYS=7
+GRACE_SECONDS=3600
+REFRESH=true
+AGENT_LABEL="worktree-sweep"
+ROOTS="${WORKTREE_SWEEP_ROOTS:-$HOME/code}"
+
+# Ignored paths that rebuild from source or a lockfile (grep -E, matched against
+# `git ls-files --others --ignored --directory` output).
+REGENERABLE='(^|/)(node_modules|\.turbo|dist|build|\.next|\.expo|\.react-router|\.cache|coverage|__pycache__|\.venv|\.build|target)(/|$)|\.tsbuildinfo$|(^|/)\.DS_Store$|(^|/)\.eslintcache$|(^|/)xcuserdata/|^\.husky/_/'
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
+
+install_agent=false
+repos_arg=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) APPLY=true ;;
+    --idle-days)
+      IDLE_DAYS="${2:?--idle-days needs a number}"
+      shift
+      ;;
+    --no-refresh) REFRESH=false ;;
+    --install-agent) install_agent=true ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -*)
+      usage >&2
+      exit 2
+      ;;
+    *) repos_arg+=("$1") ;;
+  esac
+  shift
+done
+case "$IDLE_DAYS" in '' | *[!0-9]*)
+  echo "worktree-sweep: --idle-days must be a whole number" >&2
+  exit 2
+  ;;
+esac
+IDLE_DAYS=$((10#$IDLE_DAYS))
+
+if $install_agent; then
+  self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
+  flags="--apply --idle-days $IDLE_DAYS$($REFRESH || echo ' --no-refresh')"
+  if [ "$(uname)" = Linux ]; then
+    units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    mkdir -p "$units"
+    cat >"$units/worktree-sweep.service" <<UNIT
+[Unit]
+Description=Refresh main checkouts and remove finished worktrees
+
+[Service]
+Type=oneshot
+Environment="PATH=$PATH"
+Environment="WORKTREE_SWEEP_ROOTS=$ROOTS"
+ExecStart=/bin/bash "$self" $flags
+Nice=10
+UNIT
+    cat >"$units/worktree-sweep.timer" <<UNIT
+[Unit]
+Description=Run worktree-sweep every 2 hours
+
+[Timer]
+OnCalendar=0/2:17
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+UNIT
+    systemctl --user daemon-reload
+    systemctl --user enable --now worktree-sweep.timer
+    echo "Installed $units/worktree-sweep.timer: every 2 hours. Logs: journalctl --user -u worktree-sweep"
+    echo "Remove with: systemctl --user disable --now worktree-sweep.timer && rm $units/worktree-sweep.{service,timer}"
+    exit 0
+  fi
+  [ "$(uname)" = Darwin ] || {
+    echo "worktree-sweep: --install-agent supports macOS and Linux only." >&2
+    exit 1
+  }
+  plist="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
+  log="$HOME/Library/Logs/worktree-sweep.log"
+  mkdir -p "$(dirname "$plist")" "$(dirname "$log")"
+  cat >"$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$AGENT_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$self</string>
+$(for f in $flags; do printf '    <string>%s</string>\n' "$f"; done)
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$PATH</string>
+    <key>WORKTREE_SWEEP_ROOTS</key><string>$ROOTS</string>
+  </dict>
+  <key>StartInterval</key><integer>7200</integer>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+PLIST
+  launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  echo "Installed $plist: every 2 hours, logging to $log."
+  echo "Remove with: launchctl bootout gui/$(id -u)/$AGENT_LABEL && rm $plist"
+  exit 0
+fi
+
+# Discover repos.
+repos=()
+if [ ${#repos_arg[@]} -gt 0 ]; then
+  for r in "${repos_arg[@]}"; do repos+=("$(cd "$r" && pwd -P)"); done
+else
+  IFS=: read -ra root_list <<<"$ROOTS"
+  for root in "${root_list[@]}"; do
+    for d in "$root"/*/; do
+      [ -e "${d}.git" ] || continue
+      real="$(cd "$d" && pwd -P)"
+      # A symlink in one root pointing at a repo in another would list it twice.
+      case " ${repos[*]-} " in *" $real "*) ;; *) repos+=("$real") ;; esac
+    done
+  done
+fi
+if [ ${#repos[@]} -eq 0 ]; then
+  echo "worktree-sweep: no git repos under $ROOTS."
+  exit 0
+fi
+
+TMP="$(mktemp -d)"
+LOCKDIR="${XDG_STATE_HOME:-$HOME/.local/state}"
+mkdir -p "$LOCKDIR"
+LOCK="$LOCKDIR/worktree-sweep.lock"
+# One sweep at a time; a second would race the first's removals.
+if ! mkdir "$LOCK" 2>/dev/null; then
+  holder="$(cat "$LOCK/pid" 2>/dev/null || true)"
+  # No pid yet: another sweep has just taken the lock.
+  if [ -z "$holder" ] || kill -0 "$holder" 2>/dev/null; then
+    echo "worktree-sweep: sweep pid ${holder:-starting} holds $LOCK; exiting." >&2
+    exit 1
+  fi
+  echo "worktree-sweep: clearing stale lock (holder $holder is gone)." >&2
+  rm -rf "$LOCK"
+  mkdir "$LOCK"
+fi
+echo $$ >"$LOCK/pid"
+trap 'rm -rf "$LOCK" "$TMP"' EXIT
+
+echo "worktree-sweep $(date '+%Y-%m-%d %H:%M:%S') $($APPLY && echo apply || echo dry-run), idle-days=$IDLE_DAYS, ${#repos[@]} repos"
+
+# Working directories of every running process. Fail closed.
+if ! lsof -nP -a -d cwd -Fpn >"$TMP/lsof" 2>/dev/null && [ ! -s "$TMP/lsof" ]; then
+  echo "worktree-sweep: could not list process working directories with lsof; removing nothing." >&2
+  exit 1
+fi
+awk '/^p/{pid=substr($0,2)} /^n/{print pid "\t" substr($0,2)}' "$TMP/lsof" >"$TMP/cwds"
+
+now="$(date +%s)"
+# GNU stat first: on Linux `stat -f` means filesystem status and succeeds with junk.
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+
+# Seconds since the worktree's HEAD commit or its reflog (checkout, commit,
+# reset) last changed. The index is ignored: `git status` rewrites it.
+idle_seconds() {
+  local wt="$1" gitdir last t
+  gitdir="$(git -C "$wt" rev-parse --path-format=absolute --git-dir)"
+  last="$(git -C "$wt" log -1 --format=%ct HEAD 2>/dev/null || echo 0)"
+  if [ -e "$gitdir/logs/HEAD" ]; then
+    t="$(mtime "$gitdir/logs/HEAD")"
+    [ "$t" -gt "$last" ] && last="$t"
+  fi
+  echo $((now - last))
+}
+
+# OPEN if any PR on the branch is open, else "<STATE>#<n>" of the newest, else NONE.
+pr_state() {
+  awk -F'\t' -v b="$1" '
+    $1 == b { if ($2 == "OPEN") open = 1; if ($3 + 0 > n) { n = $3 + 0; s = $2 "#" $3 } }
+    END { if (open) print "OPEN"; else if (n) print s; else print "NONE" }' "$TMP/prs"
+}
+
+# "pid command" of the first process whose cwd is inside the worktree.
+user_of() {
+  local pid
+  pid="$(awk -F'\t' -v p="$1" '$2 == p || index($2, p "/") == 1 { print $1; exit }' "$TMP/cwds")"
+  [ -n "$pid" ] || return 1
+  echo "$pid $(ps -o comm= -p "$pid" 2>/dev/null | xargs basename 2>/dev/null)"
+}
+
+# Fetch origin's default branch. A scheduled job may not reach the SSH agent (a
+# locked 1Password agent refuses the key), so a GitHub ssh remote is fetched over
+# https with gh's token first. The user@ in the URL keeps an `insteadOf
+# https://github.com/` rewrite from sending it back to ssh.
+fetch_default() {
+  local repo="$1" branch="$2" url gh_user refspec
+  refspec="+refs/heads/$branch:refs/remotes/origin/$branch"
+  url="$(git -C "$repo" remote get-url origin)" || return 1
+  if [[ $url =~ ^(ssh://)?git@github\.com[:/](.+)$ ]] && command -v gh >/dev/null 2>&1 &&
+    gh_user="$(gh config get -h github.com user 2>/dev/null)" && [ -n "$gh_user" ] &&
+    git -C "$repo" -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+      fetch -q "https://$gh_user@github.com/${BASH_REMATCH[2]}" "$refspec" 2>/dev/null; then
+    return 0
+  fi
+  git -C "$repo" fetch -q origin "$refspec"
+}
+
+# The install command when the repo's lockfile (the first one present at the new
+# commit) changed between two commits, or nothing when it did not or the repo
+# was never installed here.
+install_cmd() {
+  local repo="$1" old="$2" new="$3" f
+  [ -d "$repo/node_modules" ] || return 0
+  for f in package-lock.json pnpm-lock.yaml bun.lock bun.lockb; do
+    git -C "$repo" cat-file -e "$new:$f" 2>/dev/null || continue
+    git -C "$repo" diff --quiet "$old" "$new" -- "$f" && return 0
+    case "$f" in
+      package-lock.json) echo "npm install --no-audit --no-fund --no-save" ;;
+      pnpm-lock.yaml) echo "pnpm install --frozen-lockfile" ;;
+      *) echo "bun install --frozen-lockfile" ;;
+    esac
+    return 0
+  done
+}
+
+refresh() {
+  local repo="$1" branch head old new n cmd
+  skip_refresh() { echo "  no refresh    $1  $label"; }
+  git -C "$repo" remote get-url origin >/dev/null 2>&1 || { skip_refresh "no origin remote"; return; }
+  branch="$(git -C "$repo" symbolic-ref --short -q refs/remotes/origin/HEAD)" ||
+    for branch in origin/main origin/master ''; do
+      git -C "$repo" rev-parse -q --verify "refs/remotes/$branch" >/dev/null && break
+    done
+  [ -n "$branch" ] || { skip_refresh "no origin/HEAD (git remote set-head origin -a)"; return; }
+  branch="${branch#origin/}"
+  head="$(git -C "$repo" symbolic-ref --short -q HEAD || echo 'a detached HEAD')"
+  [ "$head" = "$branch" ] || { skip_refresh "on $head"; return; }
+  [ -z "$(git -C "$repo" --no-optional-locks status --porcelain --untracked-files=no)" ] || {
+    skip_refresh "tracked changes"
+    return
+  }
+  fetch_default "$repo" "$branch" 2>"$TMP/err" || { skip_refresh "fetch failed: $(head -1 "$TMP/err")"; return; }
+  old="$(git -C "$repo" rev-parse HEAD)"
+  new="$(git -C "$repo" rev-parse "refs/remotes/origin/$branch")"
+  [ "$old" != "$new" ] || return 0
+  git -C "$repo" merge-base --is-ancestor "$old" "$new" || { skip_refresh "has commits not on origin/$branch"; return; }
+  n="$(git -C "$repo" rev-list --count "$old..$new")"
+  [ "$n" = 1 ] && n="1 commit" || n="$n commits"
+  cmd="$(install_cmd "$repo" "$old" "$new")"
+  if ! $APPLY; then
+    echo "  would refresh $n${cmd:+, then $cmd}  $label"
+    return
+  fi
+  git -C "$repo" merge -q --ff-only --no-overwrite-ignore "$new" 2>"$TMP/err" || { skip_refresh "fast-forward failed: $(head -1 "$TMP/err")"; return; }
+  echo "  refreshed     $n  $label"
+  [ -n "$cmd" ] || return 0
+  if (cd "$repo" && $cmd) >"$TMP/install" 2>&1; then
+    echo "  installed     $cmd  $label"
+  else
+    echo "  install failed  $cmd: $(tail -1 "$TMP/install")  $label"
+  fi
+}
+
+removed=0
+kept=0
+keep() {
+  echo "  keep          $2  $label/$(basename "$1")"
+  kept=$((kept + 1))
+}
+remove() {
+  local wt="$1" why="$2"
+  if ! $APPLY; then
+    echo "  would remove  $why  $label/$(basename "$wt")"
+    removed=$((removed + 1))
+    return
+  fi
+  local ok=false
+  if command -v wt >/dev/null 2>&1; then
+    wt -C "$repo" remove --yes --foreground --no-delete-branch "$wt" 2>"$TMP/err" && ok=true
+  else
+    git -C "$repo" worktree remove "$wt" 2>"$TMP/err" && ok=true
+  fi
+  if $ok; then
+    echo "  removed       $why  $label/$(basename "$wt")"
+    removed=$((removed + 1))
+  else
+    echo "  keep          removal failed: $(head -1 "$TMP/err")  $label/$(basename "$wt")"
+    kept=$((kept + 1))
+  fi
+}
+
+for repo in "${repos[@]}"; do
+  label="$(basename "$repo")"
+  wts="$repo/.worktrees"
+  $REFRESH && refresh "$repo"
+  [ -d "$wts" ] || continue
+  # Skip repos with no GitHub remote or an unreadable PR list; guessing "no PR"
+  # would make every branch look abandoned.
+  if ! (cd "$repo" && gh pr list --state all --limit 1000 \
+    --json headRefName,state,number \
+    --jq '.[] | [.headRefName, .state, (.number|tostring)] | @tsv') >"$TMP/prs" 2>"$TMP/err"; then
+    echo "  skip repo     $label: gh pr list failed: $(head -1 "$TMP/err")"
+    continue
+  fi
+  extra=""
+  if [ -f "$repo/.config/worktree-sweep.regex" ]; then
+    extra="$(grep -Ev '^\s*(#|$)' "$repo/.config/worktree-sweep.regex" | paste -sd'|' - || true)"
+  fi
+  regen="$REGENERABLE${extra:+|$extra}"
+
+  : >"$TMP/worktrees"
+  wt_path="" branch="" locked=false
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "worktree "*) wt_path="${line#worktree }" ;;
+      "branch refs/heads/"*) branch="${line#branch refs/heads/}" ;;
+      locked*) locked=true ;;
+      "")
+        # \x1f, not a tab: read collapses repeated whitespace separators, so a
+        # detached worktree's empty branch would shift "locked" into its place.
+        [ -n "$wt_path" ] && printf '%s\x1f%s\x1f%s\n' "$wt_path" "$branch" "$locked" >>"$TMP/worktrees"
+        wt_path="" branch="" locked=false
+        ;;
+    esac
+  done < <(git -C "$repo" worktree list --porcelain; echo)
+
+  while IFS=$'\x1f' read -r wt branch locked; do
+    case "$wt" in "$wts"/*) ;; *) continue ;; esac
+    [ -d "$wt" ] || continue # missing dir: `git worktree prune` below handles it
+    if [ "$locked" = true ]; then
+      keep "$wt" "locked"
+      continue
+    fi
+    if user="$(user_of "$wt")"; then
+      keep "$wt" "in use by pid $user"
+      continue
+    fi
+    if [ -n "$(git -C "$wt" --no-optional-locks status --porcelain 2>/dev/null | head -1)" ]; then
+      keep "$wt" "uncommitted changes"
+      continue
+    fi
+    artifacts="$(git -C "$wt" --no-optional-locks ls-files --others --ignored --exclude-standard --directory 2>/dev/null |
+      grep -Ev "$regen" | head -3 | tr '\n' ' ' || true)"
+    if [ -n "$artifacts" ]; then
+      keep "$wt" "ignored files that may matter: ${artifacts% }"
+      continue
+    fi
+    idle="$(idle_seconds "$wt")"
+    idle_days=$((idle / 86400))
+    if [ -z "$branch" ]; then
+      if [ -z "$(git -C "$wt" for-each-ref --contains HEAD --count=1 refs/heads refs/remotes 2>/dev/null)" ]; then
+        keep "$wt" "detached HEAD not on any branch"
+      elif [ "$idle" -lt $((IDLE_DAYS * 86400)) ]; then
+        keep "$wt" "detached, idle ${idle_days}d"
+      else
+        remove "$wt" "detached, idle ${idle_days}d"
+      fi
+      continue
+    fi
+    state="$(pr_state "$branch")"
+    case "$state" in
+      OPEN) keep "$wt" "PR open" ;;
+      MERGED* | CLOSED*)
+        if [ "$idle" -lt "$GRACE_SECONDS" ]; then
+          keep "$wt" "PR ${state%%#*} but touched in the last hour"
+        else
+          remove "$wt" "PR ${state#*#} $(echo "${state%%#*}" | tr '[:upper:]' '[:lower:]')"
+        fi
+        ;;
+      *)
+        if [ "$idle" -lt $((IDLE_DAYS * 86400)) ]; then
+          keep "$wt" "no PR, idle ${idle_days}d"
+        else
+          remove "$wt" "no PR, idle ${idle_days}d"
+        fi
+        ;;
+    esac
+  done <"$TMP/worktrees"
+
+  $APPLY && git -C "$repo" worktree prune
+done
+
+# A Turbo cache kept in <repo>/.git/turbo-cache (shared by all worktrees) has no
+# eviction of its own; drop entries not written in 14 days.
+if $APPLY; then
+  for repo in "${repos[@]}"; do
+    [ -d "$repo/.git/turbo-cache" ] && find "$repo/.git/turbo-cache" -type f -mtime +14 -delete 2>/dev/null
+  done
+fi
+
+echo "$removed $($APPLY && echo removed || echo to remove), $kept kept. Branches are kept."
